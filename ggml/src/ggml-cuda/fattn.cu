@@ -247,6 +247,8 @@ bool ggml_cuda_fattn_is_supported(ggml_backend_cuda_context & ctx, const ggml_te
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
+    if (!mask || K->ne[1] % FATTN_KQ_STRIDE != 0) return false;
+
     if (dst->src[6] && (Q->ne[0] != 128 || V->ne[0] != 128)) {
         return false;
     }
