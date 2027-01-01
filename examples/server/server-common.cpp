@@ -1781,6 +1781,14 @@ server_tokens server_tokens::get_tokens_exclude_think(const llama_context * ctx,
 }
 
 common_prefix server_tokens::get_common_prefix(const llama_context* ctx, const server_tokens& b, bool exact) const {
+    if (exact) {
+        const size_t n = get_common_prefix_exact(b);
+        common_prefix token_prefix;
+        token_prefix.first = n;
+        token_prefix.second = n;
+        return token_prefix;
+    }
+
     common_prefix token_prefix;
 
     size_t n = get_common_prefix_exact(b); // strict token match as a starting point
@@ -2007,14 +2015,14 @@ float server_tokens::get_tokens_similarity(const llama_context* ctx, const serve
     GGML_ASSERT(n_keep >= 0 && n_discard >= 0);
     float sim_cur = 0;
     if (n_keep == 0 && n_discard == 0) {
-        auto lcp_len = get_common_prefix(ctx, tokens);
+        auto lcp_len = get_common_prefix(ctx, tokens, true);
         sim_cur = get_slot_similarity(lcp_len.second, tokens.size(), size());
     }
     else {
         // remove tokens due to context shift and compare
         auto tokens_ctx_shift = tokens.clone(); // copy cache tokens
         tokens_ctx_shift.discard_n_tokens(n_keep, n_discard);
-        auto lcp_len = get_common_prefix(ctx, tokens_ctx_shift);
+        auto lcp_len = get_common_prefix(ctx, tokens_ctx_shift, true);
         sim_cur = get_slot_similarity(lcp_len.second, tokens_ctx_shift.size(), size());
     }
     return sim_cur;
@@ -2025,14 +2033,14 @@ float server_tokens::get_cached_tokens_similarity(const llama_context* ctx, cons
     GGML_ASSERT(n_keep >= 0 && n_discard >= 0);
     float sim_cur = 0;
     if (n_keep == 0 && n_discard == 0) {
-        auto lcp_len = get_common_prefix(ctx, tokens);
+        auto lcp_len = get_common_prefix(ctx, tokens, true);
         sim_cur = (float)lcp_len.first / size();
     }
     else {
         // remove tokens due to context shift and compare
         auto tokens_ctx_shift = tokens.clone(); // copy cache tokens
         tokens_ctx_shift.discard_n_tokens(n_keep, n_discard);
-        auto lcp_len = get_common_prefix(ctx, tokens_ctx_shift);
+        auto lcp_len = get_common_prefix(ctx, tokens_ctx_shift, true);
         sim_cur = (float)lcp_len.first / size();
     }
     return sim_cur;

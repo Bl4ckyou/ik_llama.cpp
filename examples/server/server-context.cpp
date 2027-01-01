@@ -1071,7 +1071,7 @@ float server_context::calculate_slot_f_keep(const server_slot & slot, llama_cont
 std::pair<common_prefix, float> server_context::calculate_slot_similarity(const server_slot& slot, llama_context* ctx, const server_tokens& a, const server_tokens& b) {
     std::pair<common_prefix, float> sim;
     // length of the Longest Common Prefix between the current slot's prompt and the input prompt
-    common_prefix lcp_len = a.get_common_prefix(slot.ctx, b);
+    common_prefix lcp_len = a.get_common_prefix(slot.ctx, b, true);
     // fraction of the Longest Common Prefix length with respect to the input prompt and cached prompt length
     float sim_cur = a.get_tokens_similarity(slot.ctx, b, 0, 0);
     // handle context shift
@@ -1344,8 +1344,16 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.sparams.adaptive_decay = json_value(data, "adaptive_decay", default_sparams.adaptive_decay);
     slot.sparams.adaptive_updt_w_cur = json_value(data, "adaptive_updt_w_cur", default_sparams.adaptive_updt_w_cur);
     slot.sparams.penalize_nl = json_value(data, "penalize_nl", default_sparams.penalize_nl);
-    slot.params.n_keep = json_value(data, "n_keep", slot.params.n_keep);
-    slot.params.n_discard = json_value(data, "n_discard", defaults.n_discard);
+    const int32_t n_keep = json_value(data, "n_keep", slot.params.n_keep);
+    const int32_t n_discard = json_value(data, "n_discard", defaults.n_discard);
+    if (n_keep < -1 || n_keep >= slot.n_ctx) {
+        throw std::runtime_error("\"n_keep\" must be -1 or between 0 and n_ctx - 1");
+    }
+    if (n_discard < 0 || n_discard >= slot.n_ctx) {
+        throw std::runtime_error("\"n_discard\" must be between 0 and n_ctx - 1");
+    }
+    slot.params.n_keep = n_keep;
+    slot.params.n_discard = n_discard;
     slot.sparams.seed = json_value(data, "seed", default_sparams.seed);
     slot.sparams.n_probs = json_value(data, "n_probs", default_sparams.n_probs);
     slot.sparams.min_keep = json_value(data, "min_keep", default_sparams.min_keep);
@@ -3436,6 +3444,18 @@ static int64_t load_server_tokens_from_file(const std::string & filename,  serve
 }
 
 void server_context::process_single_task(server_task&& task) {
+    if (reload_pending.load()) {
+        switch (task.type) {
+            case SERVER_TASK_TYPE_RELOAD_TENSORS:
+            case SERVER_TASK_TYPE_METRICS:
+            case SERVER_TASK_TYPE_NEXT_RESPONSE:
+            case SERVER_TASK_TYPE_CANCEL:
+                break;
+            default:
+                queue_tasks.defer(std::move(task));
+                return;
+        }
+    }
     switch (task.type) {
     case SERVER_TASK_TYPE_COMPLETION:
     case SERVER_TASK_TYPE_INFILL:
@@ -3445,7 +3465,7 @@ void server_context::process_single_task(server_task&& task) {
     {
         const int id_slot = json_value(task.data, "id_slot", -1);
 
-        if (lora_pending_id != -1) {
+        if (lora_pending_id != -1 || reload_pending.load()) {
             queue_tasks.defer(std::move(task));
             break;
         }
@@ -3763,6 +3783,11 @@ void server_context::process_single_task(server_task&& task) {
             break;
         }
         const bool has_tokens = n_tokens_read > 0;
+        if (has_tokens && (!tokens.validate(ctx) ||
+                tokens.size() + system_tokens.size() >= (size_t) slot->n_ctx)) {
+            send_error(task, "Unable to restore slot, invalid or oversized cached token data", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
         // the saved KV includes the system prompt, which must match the current one;
         // files without this record (saved by older versions) can only be used without a system prompt
         if (saved_system_tokens.value_or(std::vector<llama_token>()) != system_tokens) {
@@ -3896,27 +3921,61 @@ void server_context::process_single_task(server_task&& task) {
             lora_pending_id = -1;
             queue_tasks.notify_slot_changed();
         }
-        const std::vector<float> scales_old = default_lora();
-        for (size_t i = 0; i < lora_adapters.size(); ++i) {
-            lora_adapters[i].scale = scales[i];
-        }
-        if (update_system) {
-            system_prompt_set(system_prompt);
-            if (!system_prompt_update()) {
-                for (size_t i = 0; i < lora_adapters.size(); ++i) {
-                    lora_adapters[i].scale = scales_old[i];
-                }
-                // if this fails too, system_need_update stays set and the next use of the slots retries it
-                system_prompt_update();
-                send_error(task, "failed to recompute the system prompt, the LoRA scales are unchanged", ERROR_TYPE_SERVER);
-                break;
+        bool system_update_failed = false;
+        {
+            std::lock_guard<std::mutex> lock(lora_adapters_mutex);
+            const std::vector<float> scales_old = default_lora();
+            for (size_t i = 0; i < lora_adapters.size(); ++i) {
+                lora_adapters[i].scale = scales[i];
             }
+            if (update_system) {
+                system_prompt_set(system_prompt);
+                if (!system_prompt_update()) {
+                    for (size_t i = 0; i < lora_adapters.size(); ++i) {
+                        lora_adapters[i].scale = scales_old[i];
+                    }
+                    // if this fails too, system_need_update stays set and the next use of the slots retries it
+                    system_prompt_update();
+                    system_update_failed = true;
+                }
+            }
+        }
+        if (system_update_failed) {
+            send_error(task, "failed to recompute the system prompt, the LoRA scales are unchanged", ERROR_TYPE_SERVER);
+            break;
         }
         server_task_result result;
         result.id = task.id;
         result.error = false;
         result.data = json{ { "success", true } };
         queue_results.send(result);
+    } break;
+    case SERVER_TASK_TYPE_RELOAD_TENSORS:
+    {
+        bool busy = false;
+        for (const auto & slot : slots) {
+            if (slot.state != SLOT_STATE_IDLE || slot.command != SLOT_COMMAND_NONE) {
+                busy = true;
+                break;
+            }
+        }
+        if (busy) {
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+        try {
+            llama_synchronize(ctx);
+            if (llama_reload_changed_tensors(ctx)) {
+                clear_caches_after_reload();
+                LOG_INFO("hotswap: tensors reloaded; KV cache, cached prompts and checkpoints cleared", {});
+            }
+        } catch (const std::exception & e) {
+            LOG_ERROR("hotswap: tensor reload failed", {{"error", e.what()}});
+        } catch (...) {
+            LOG_ERROR("hotswap: tensor reload failed", {{"error", "unknown error"}});
+        }
+        reload_pending.store(false);
+        queue_tasks.notify_slot_changed();
     } break;
     case SERVER_TASK_TYPE_LOAD_CONTROL_VECTOR:
     {
@@ -4225,10 +4284,15 @@ void server_context::context_shift_find_n_tokens(llama_context* ctx, const serve
 
 void server_context::context_shift_prompt(llama_context* ctx, server_slot& slot, bool exact) {
     int n_keep = std::max(0, slot.params.n_keep + add_bos_token);
+    // leave room for at least one discarded and one evaluated token
+    const int max_keep = std::max(0, slot.n_ctx - 2);
+    n_keep = std::min(n_keep, max_keep);
     const int n_left = slot.n_ctx - n_keep;
-    int n_discard = slot.params.n_discard ? slot.params.n_discard : (n_left / 2);
+    int n_discard = slot.params.n_discard > 0 ? slot.params.n_discard : std::max(1, n_left / 2);
+    n_discard = std::min(n_discard, std::max(1, n_left - 1));
     adjust_n_to_support_context_shift(slot.prompt_tokens, n_keep, n_discard);
-    if (n_discard<=0 || !tokens_support_context_shift(slot.prompt_tokens, n_keep, n_discard)) {
+    if (n_keep < 0 || n_discard <= 0 || n_keep + n_discard >= slot.n_ctx ||
+            !tokens_support_context_shift(slot.prompt_tokens, n_keep, n_discard)) {
         return;
     }
     int n_discard_prompt = 0;
@@ -4258,6 +4322,23 @@ void server_context::context_shift_prompt(llama_context* ctx, server_slot& slot,
     slot.n_kept_prompt = n_keep;
     slot.prompt_tokens.discard_n_tokens(n_keep, n_discard_prompt);
     slot.n_prompt_tokens = slot.prompt_tokens.size();
+}
+
+void server_context::abort_active_slots(const std::string & error) {
+    common_batch_clear(batch);
+    for (auto & slot : slots) {
+        if (slot.is_processing()) {
+            send_error(slot, error, ERROR_TYPE_SERVER);
+            slot.release();
+        }
+        slot.i_batch = -1;
+        slot.i_batch_dft.clear();
+        slot.drafted.clear();
+        slot.prompt_batch_i0 = -1;
+        slot.prompt_batch_i1 = -1;
+        slot.token_buffer.clear();
+    }
+    release_slots();
 }
 
 void server_context::release_slots()
@@ -4550,7 +4631,7 @@ void server_context::apply_checkpoint(server_slot & slot) {
                     // the reused prefix, ignoring whitespace-only differences.
                     const llama_pos pos_c = std::min(pos_next, std::max(ck->pos_min + 1, ck->pos_max + 1));
                     const int32_t n_c = slot.cache_tokens.size_up_to_pos(std::max<llama_pos>(0, pos_c - pos_base));
-                    const auto pfx = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, n_c, false);
+                    const auto pfx = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, n_c, true);
                     drop = (int32_t) pfx.first != n_c;
                 }
                 if (drop) {
@@ -4608,8 +4689,7 @@ void server_context::apply_checkpoint(server_slot & slot) {
                     // continue after the last checkpoint token
                     pos_next = std::min(pos_next, it->pos_max + 1);
                     slot.n_past = slot.cache_tokens.size_up_to_pos(std::max<llama_pos>(0, pos_next - pos_base));
-                    const bool exact_prefix = !llama_model_has_recurrent(model);
-                    auto prefix = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, slot.n_past, exact_prefix);
+                    auto prefix = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, slot.n_past, true);
                     slot.n_past_prompt = prefix.second;
 
                     if ((int32_t) prefix.first != slot.n_past) {
@@ -5054,7 +5134,14 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                                 {"prompt_tokens",   prompt_tokens.detokenize(ctx, true)},
                                 });
 
-                            GGML_ASSERT(slot.n_prompt_tokens < slot.n_ctx);
+                            if (slot.n_prompt_tokens >= slot.n_ctx) {
+                                send_error(slot,
+                                        string_format("request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
+                                            slot.n_prompt_tokens, slot.n_ctx),
+                                        ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                slot.release();
+                                continue;
+                            }
 
 #ifndef NDEBUG
                             // debug
@@ -5080,7 +5167,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                             GGML_ASSERT(slot.ga_n == 1);
 
                             // reuse any previously computed tokens that are common with the new prompt
-                            common_prefix prefix = slot.cache_tokens.get_common_prefix(ctx, prompt_tokens);
+                            common_prefix prefix = slot.cache_tokens.get_common_prefix(ctx, prompt_tokens, true);
                             LLAMA_LOG_INFO("======== Cache: cache_size = %d, n_past =  %d, n_past_prompt = %d\n", (int32_t)slot.cache_tokens.size(),  (int32_t)prefix.first, (int32_t)prefix.second);
                             int32_t size_threshold = 20;
                             slot.n_past = prefix.first;
@@ -5965,7 +6052,25 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                         });
                 }
 
+                const int32_t batch_end = i + n_tokens;
                 for (auto& slot : slots) {
+                    if (!slot.is_processing()) {
+                        continue;
+                    }
+                    bool in_decode_batch = slot.i_batch >= i && slot.i_batch < batch_end;
+                    if (!in_decode_batch) {
+                        for (int32_t idx : slot.i_batch_dft) {
+                            if (idx >= i && idx < batch_end) {
+                                in_decode_batch = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool in_prompt_batch = slot.prompt_batch_i0 >= 0 &&
+                            slot.prompt_batch_i0 < batch_end && slot.prompt_batch_i1 > i;
+                    if (!in_decode_batch && !in_prompt_batch) {
+                        continue;
+                    }
                     slot.state = SLOT_STATE_PROCESSING;
                     slot.command = SLOT_COMMAND_NONE;
                     if (ret == user_cancel) {

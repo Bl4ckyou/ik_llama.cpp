@@ -1090,14 +1090,14 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         prompt_tokens = prompt.tokens.clone();
         tokens_new_ex = tokens_new.clone();
     }
-    const auto lcp_best = prompt_tokens.get_common_prefix(ctx, tokens_new_ex);
+    const auto lcp_best = prompt_tokens.get_common_prefix(ctx, tokens_new_ex, true);
     float f_keep_best = prompt_tokens.size() == 0 ? 0.0f : float(lcp_best.second) / prompt_tokens.size();
     float sim_best = prompt_tokens.get_tokens_similarity(ctx, tokens_new_ex, prompt.n_kept_prompt, prompt.n_discarded_prompt);
     LLAMA_LOG_INFO(" - looking for better prompt, base f_keep = %.3f, sim = %.3f, n_keep = %d, n_discarded_prompt = %d\n", f_keep_best, sim_best, prompt.n_kept_prompt, prompt.n_discarded_prompt);
 
     auto it_best = states.end();
     // LCP of the new prompt against the selected entry's tokens (updated together with it_best)
-    const auto lcp_best_raw = think_tokens.exclude ? prompt.tokens.get_common_prefix(ctx, tokens_new) : lcp_best;
+    const auto lcp_best_raw = think_tokens.exclude ? prompt.tokens.get_common_prefix(ctx, tokens_new, true) : lcp_best;
     size_t lcp_best_len = lcp_best_raw.first;
     // Highest usable checkpoint <= lcp_best_len in the current best candidate
     size_t best_ckpt_pos = 0;
@@ -1123,9 +1123,9 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         else {
             tokens = it->tokens.clone();
         }
-        const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
+        const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex, true);
         const float f_keep_cur = tokens.size() == 0 ? 0.0f : float(lcp_cur.first) / tokens.size();
-        const auto lcp_cur_raw = think_tokens.exclude ? it->tokens.get_common_prefix(ctx, tokens_new) : lcp_cur;
+        const auto lcp_cur_raw = think_tokens.exclude ? it->tokens.get_common_prefix(ctx, tokens_new, true) : lcp_cur;
 
         size_t cur_ckpt_pos = 0;
         if (use_lcp) {
@@ -1222,7 +1222,7 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         }
         auto tokens_ctx_shift = prompt.tokens.clone();  // copy cache tokens
         tokens_ctx_shift.discard_n_tokens(prompt.n_kept_prompt, prompt.n_discarded_prompt);
-        auto prefix = it->tokens.get_common_prefix(ctx, tokens_ctx_shift);
+        auto prefix = it->tokens.get_common_prefix(ctx, tokens_ctx_shift, true);
         const size_t len = prefix.first;
         const size_t len_prompt = prefix.second;
         // first check if the current state is contained fully in the cache
@@ -1237,6 +1237,18 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         }
         else {
             ++it;
+        }
+    }
+
+    if (limit_size > 0) {
+        if (state_size > limit_size) {
+            LLAMA_LOG_INFO(" - prompt cache state (%.3f MiB) exceeds cache limit (%.3f MiB), not caching\n",
+                    state_size / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+            return nullptr;
+        }
+        while (!states.empty() && size() > limit_size - state_size) {
+            LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            states.pop_front();
         }
     }
 
@@ -1270,25 +1282,18 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         /*.lora            =*/ prompt.lora,
     };
 
-    return &cur;
+    update();
+    return states.empty() ? nullptr : &states.back();
 }
 
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
-        // always keep at least one state, regardless of the limits
         while (states.size() > 1 && size() > limit_size) {
-            if (states.empty()) {
-                break;
-            }
-
             LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
             states.pop_front();
         }
 
-        // Trim checkpoints when the remaining state exceeds the limit. Keep the
-        // prompt-end checkpoint while another checkpoint can be evicted instead.
         for (auto& state : states) {
             while (size() > limit_size && !state.checkpoints.empty()) {
                 auto it = state.checkpoints.begin();
@@ -1299,6 +1304,11 @@ void server_prompt_cache::update() {
                     it->size() / (1024.0 * 1024.0));
                 state.checkpoints.erase(it);
             }
+        }
+
+        while (!states.empty() && size() > limit_size) {
+            LLAMA_LOG_INFO(" - cache size limit reached, removing state (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
+            states.pop_front();
         }
     }
 
